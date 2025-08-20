@@ -1,0 +1,59 @@
+---
+- hosts: pg
+  order: sorted
+  tasks:
+    - name: Update Repository cache
+      become: true
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+        force_apt_get: true
+
+    - name: Install packages
+      become: yes
+      apt:
+        name: "{{ packages }}"
+        state: present
+      vars:
+        packages:
+           - pgbouncer
+
+    - name: Edit pgbouncer config
+      become: true
+      lineinfile:
+        name: "/etc/pgbouncer/pgbouncer.ini"
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+      with_items:
+        - {regexp: '\\[databases\\]', line: "[databases]\n* = host=localhost port=5000"}
+        - {regexp: '^listen_addr =', line: "listen_addr = {{ ansible_default_ipv4.address }}"}
+        - {regexp: '^listen_port = 6432', line: "listen_port = 7432"}
+        - {regexp: '^auth_type =', line: "auth_type = scram-sha-256"}
+        - {regexp: ';admin_users =', line: "admin_users = postgres, {{ pg_admin_user }}"}
+        - {regexp: ';max_client_conn =', line: "max_client_conn = {{ pgb_max_connections }}"}
+        - {regexp: ';default_pool_size =', line: "default_pool_size = {{ pgb_default_pool_size }}"}        
+        - {regexp: ';ignore_startup_parameters = extra_float_digits', line: "ignore_startup_parameters = extra_float_digits"}
+
+    - name: Get password secret of database users
+      shell: psql -h localhost -p 5000 -U postgres -d postgres -t -c "select concat('\"',usename, '\" \"',passwd, '\"') as content from pg_shadow;"
+      register: user_list
+
+    - name: Edit userlists.txt
+      become: true
+      copy:
+        content:  "{{  user_list.stdout_lines|join('\n') }}"
+        dest: "/etc/pgbouncer/userlist.txt"
+
+    - name: Restart pgbouncer service
+      become: true
+      ansible.builtin.service:
+        name: pgbouncer
+        state: restarted
+
+    - name: Check connection to postgres via pgbouncer
+      shell: psql -U postgres -h {{ ansible_default_ipv4.address }} -p 7432 -t -c "select inet_server_addr()"
+      register: connection_check
+
+    - name: Connection check output
+      debug:
+        msg: "PostgreSQL Primary IP: {{ connection_check.stdout }}"

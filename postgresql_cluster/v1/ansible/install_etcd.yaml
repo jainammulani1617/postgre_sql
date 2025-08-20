@@ -1,0 +1,48 @@
+---
+- hosts: pg-etcd
+  order: sorted
+  tasks:
+    - name: Change timezone to IST
+      become: true
+      shell: timedatectl set-timezone Asia/Kolkata
+
+    - name: Update Repository cache
+      become: true
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+        force_apt_get: true
+
+    - name: Install packages
+      become: yes
+      apt:
+        name: "{{ packages }}"
+        state: present
+      vars:
+        packages:
+           - etcd
+
+    - name: Backup etcd config
+      become: true
+      shell: cp /etc/default/etcd /etc/default/etcd_bak
+
+    - name: Edit etcd config
+      become: true
+      lineinfile:
+        name: "/etc/default/etcd"
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+      with_items:
+        - {regexp: '^# ETCD_NAME=', line: "ETCD_NAME={{ inventory_hostname }}"}
+        - {regexp: '^# ETCD_INITIAL_CLUSTER=', line: "ETCD_INITIAL_CLUSTER=\"{{ hostvars[groups['pg-etcd'][0]]['inventory_hostname'] }}=http://{{ hostvars[groups['pg-etcd'][0]]['ansible_default_ipv4']['address'] }}:2380,{{ hostvars[groups['pg-etcd'][1]]['inventory_hostname'] }}=http://{{ hostvars[groups['pg-etcd'][1]]['ansible_default_ipv4']['address'] }}:2380,{{ hostvars[groups['pg-etcd'][2]]['inventory_hostname'] }}=http://{{ hostvars[groups['pg-etcd'][2]]['ansible_default_ipv4']['address'] }}:2380\""}
+        - {regexp: '^# ETCD_INITIAL_CLUSTER_TOKEN=', line: "ETCD_INITIAL_CLUSTER_TOKEN=\"{{ etcd_initital_cluster_token }}\""}
+        - {regexp: '^# ETCD_INITIAL_CLUSTER_STATE=', line: "ETCD_INITIAL_CLUSTER_STATE=\"new\""}
+        - {regexp: '^# ETCD_INITIAL_ADVERTISE_PEER_URLS=', line: "ETCD_INITIAL_ADVERTISE_PEER_URLS=\"http://{{ ansible_default_ipv4.address }}:2380\""}
+        - {regexp: '^# ETCD_DATA_DIR=', line: "ETCD_DATA_DIR=\"{{ etcd_data_dir }}\""}
+        - {regexp: '^# ETCD_LISTEN_PEER_URLS=', line: "ETCD_LISTEN_PEER_URLS=\"http://{{ ansible_default_ipv4.address }}:2380\""}
+        - {regexp: '^# ETCD_LISTEN_CLIENT_URLS=', line: "ETCD_LISTEN_CLIENT_URLS=\"http://{{ ansible_default_ipv4.address }}:2379,http://localhost:2379\""}
+        - {regexp: '^# ETCD_ADVERTISE_CLIENT_URLS=', line: "ETCD_ADVERTISE_CLIENT_URLS=\"http://{{ ansible_default_ipv4.address }}:2379\""}
+
+    - name: Restart etcd service
+      become: true
+      shell: systemctl restart etcd

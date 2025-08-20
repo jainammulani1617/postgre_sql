@@ -1,0 +1,327 @@
+---
+- hosts: pg
+  order: sorted
+  tasks:
+    - name: Decrease swappiness
+      become: true
+      ansible.posix.sysctl:
+        name: vm.swappiness
+        value: '5'
+        state: present
+        reload: true
+        sysctl_file: /etc/sysctl.conf
+
+    - name: Set TCP Keepalive Setting
+      become: true
+      ansible.posix.sysctl:
+        name: net.ipv4.tcp_keepalive_time
+        value: '300'
+        state: present
+        reload: true
+        sysctl_file: /etc/sysctl.conf
+
+    - name: Copy shell script to mount storage
+      become: true
+      copy:
+        src: "{{ mount_storage_path }}"
+        dest: /home/ubuntu/mount_storage.sh
+        owner: ubuntu
+        group: ubuntu
+
+    - name: Mount storage
+      shell: chmod +x mount_storage.sh && sed -i -e 's/\r$//' mount_storage.sh && /bin/bash mount_storage.sh
+
+    - name: Fetch key
+      become: true
+      shell: sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+
+    - name: Add key
+      become: true
+      shell: wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | apt-key add -
+
+    - name: Update Repository cache
+      become: true
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+        force_apt_get: true
+
+    - name: Install packages
+      become: yes
+      apt:
+        name: "{{ packages }}"
+        state: present
+      vars:
+        packages:
+           - postgresql-14
+           - patroni
+           - acl
+           - python3-pip
+           - libpq-dev
+           - pgbackrest
+           - pgbadger
+
+    - name: Remove data directory
+      become: true
+      shell: rm -fr /var/lib/postgresql/14/main
+
+    - name: Setup data directory
+      become: true
+      shell: |
+        mkdir -p /data/pgsql/14
+        mkdir -p /commitlog/pgsql/14
+        chown -R postgres:postgres /data/pgsql/14
+        chown -R postgres:postgres /commitlog/pgsql/14
+        chown -R postgres. /data/
+        chown -R postgres. /commitlog/
+        chmod -R u+rwx,g-rwx,o-rwx /data/pgsql/14
+        chmod -R u+rwx,g-rwx,o-rwx /commitlog/pgsql/14
+
+    - name: Setup log directory for patroni
+      become: true
+      shell: |
+        mkdir -p /var/log/patroni
+        chown -R postgres:postgres /var/log/patroni
+
+    - name: Copy patroni configuration
+      become: true
+      copy:
+        src: config/config.yaml
+        dest: "{{ patroni_config_path }}"
+
+    - name: Edit patroni configuration - Cluster Name
+      become: true
+      ansible.builtin.replace:
+        path: "{{ patroni_config_path }}"
+        regexp: 'cluster_name'
+        replace: '{{ patroni_cluster_name }}'
+
+    - name: Edit patroni configuration - Node Name
+      become: true
+      ansible.builtin.replace:
+        path: "{{ patroni_config_path }}"
+        regexp: 'node_name'
+        replace: '{{ inventory_hostname }}'
+
+    - name: Edit patroni configuration - Node IP
+      become: true
+      ansible.builtin.replace:
+        path: "{{ patroni_config_path }}"
+        regexp: 'pgnode'
+        replace: '{{ ansible_default_ipv4.address }}'
+
+    - name: Edit patroni configuration - postgres password
+      become: true
+      ansible.builtin.replace:
+        path: "{{ patroni_config_path }}"
+        regexp: 'postgres_pass'
+        replace: '{{ postgres_pass }}'
+
+    - name: Edit patroni configuration - replicator password
+      become: true
+      ansible.builtin.replace:
+        path: "{{ patroni_config_path }}"
+        regexp: 'replicator_pass'
+        replace: '{{ replicator_pass }}'
+
+    - name: Edit patroni configuration - backup stanza name
+      become: true
+      ansible.builtin.replace:
+        path: "{{ patroni_config_path }}"
+        regexp: 'stanza_name'
+        replace: '{{ patroni_cluster_name }}'
+
+    - name: Edit patroni configuration - max connections
+      become: true
+      ansible.builtin.replace:
+        path: "{{ patroni_config_path }}"
+        regexp: 'mx_conn'
+        replace: '{{ max_connections }}'
+
+    - name: Edit patroni configuration - max worker processes
+      become: true
+      ansible.builtin.replace:
+        path: "{{ patroni_config_path }}"
+        regexp: 'mx_w_p'
+        replace: '{{ max_worker_processes }}'
+
+    - name: Pause for a moment to let things cool down
+      ansible.builtin.pause:
+        seconds: 60
+
+    - name: Start patroni service on master
+      become: true
+      shell: systemctl start patroni
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Pause for a moment to let cluster inititation complete
+      ansible.builtin.pause:
+        seconds: 30
+
+    - name: Pause patroni service on master to change pg_wal location
+      shell: patronictl -c {{ patroni_config_path }} pause
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Change pg_wal directory & fix permissions
+      become: true
+      shell: |
+        if [ ! -d "/data/pgsql/14/pg_wal-backup" ]; then
+          rsync -av /data/pgsql/14/pg_wal/ /commitlog/pgsql/14
+          mv /data/pgsql/14/pg_wal /data/pgsql/14/pg_wal-backup
+          ln -s /commitlog/pgsql/14 /data/pgsql/14/pg_wal
+          chown -R postgres:postgres /data/pgsql/14
+          chown -R postgres:postgres /commitlog/pgsql/14
+          chmod -R u+rwx,g-rwx,o-rwx /data/pgsql/14
+          chmod -R u+rwx,g-rwx,o-rwx /commitlog/pgsql/14
+        fi
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Resume patroni service on master after changing pg_wal location
+      shell: patronictl -c {{ patroni_config_path }} resume
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Pause for a moment to let cluster inititation complete
+      ansible.builtin.pause:
+        seconds: 30
+
+    - name: Start patroni service on replica
+      become: true
+      shell: systemctl start patroni
+      when: inventory_hostname == 'pg-node-1'
+
+    - name: Copy tuning sql file - Primary
+      become: true
+      copy:
+        src: "{{ primary_tuning_path }}"
+        dest: /var/lib/postgresql/tuning.sql
+        owner: postgres
+        group: postgres
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Copy tuning sql file - Replica
+      become: true
+      copy:
+        src: "{{ replica_tuning_path }}"
+        dest: /var/lib/postgresql/tuning.sql
+        owner: postgres
+        group: postgres
+      when: inventory_hostname == 'pg-node-1'
+
+    - name: Change performance & log settings - Primary
+      become: true
+      become_user: postgres
+      shell: cat /var/lib/postgresql/tuning.sql | psql -U postgres
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Change performance & log settings - Replica
+      become: true
+      become_user: postgres
+      shell: cat /var/lib/postgresql/tuning.sql | psql -U postgres
+      when: inventory_hostname == 'pg-node-1'
+
+    - name: Install pg_stat_statements extension
+      become: true
+      become_user: postgres
+      shell: psql -c "CREATE EXTENSION pg_stat_statements;"
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Restart patroni cluster
+      expect:
+        command: patronictl -c {{ patroni_config_path }} restart {{ patroni_cluster_name }}
+        responses:
+          When should the restart take place: "now"
+          Are you sure you want to restart members: "y"
+          Restart if the PostgreSQL version is less than provided: ""
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Create postgres admin user
+      become: true
+      become_user: postgres
+      postgresql_user:
+        name: "{{ pg_admin_user }}"
+        password: "{{ pg_admin_pass }}"
+        role_attr_flags: CREATEDB,SUPERUSER,INHERIT,CREATEDB,CREATEROLE
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Create postgres application user
+      become: true
+      become_user: postgres
+      postgresql_user:
+        name: "{{ pg_app_user }}"
+        password: "{{ pg_app_pass }}"
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Copy pgbackrest configuration
+      become: true
+      copy:
+        src: config/pgbackrest.conf
+        dest: "{{ pgbackrest_config_path }}"
+
+    - name: Edit pgbackrest configuration - aws region
+      become: true
+      ansible.builtin.replace:
+        path: "{{ pgbackrest_config_path }}"
+        regexp: 'aws_region'
+        replace: '{{ aws_region }}'
+
+    - name: Edit pgbackrest configuration - aws s3 bucket
+      become: true
+      ansible.builtin.replace:
+        path: "{{ pgbackrest_config_path }}"
+        regexp: 'aws_s3_bucket'
+        replace: '{{ aws_s3_bucket }}'
+
+    - name: Edit pgbackrest configuration - stanza name
+      become: true
+      ansible.builtin.replace:
+        path: "{{ pgbackrest_config_path }}"
+        regexp: 'patroni_cluster_name'
+        replace: '{{ patroni_cluster_name }}'
+
+    - name: Create stanza for database backups
+      become: true
+      become_user: postgres
+      shell: pgbackrest --stanza={{ patroni_cluster_name }} stanza-create
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Check stanza for database backups
+      become: true
+      become_user: postgres
+      shell: pgbackrest --stanza={{ patroni_cluster_name }} check
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Take full database backup of cluster
+      become: true
+      become_user: postgres
+      shell: pgbackrest --stanza={{ patroni_cluster_name }} backup
+      when: inventory_hostname == 'pg-node-0'
+
+    - name: Add crontab entry for full backup
+      become: true
+      cron:
+        name: PG cluster full backup
+        weekday: 0
+        minute: 0
+        hour: 1
+        user: postgres
+        job: "pgbackrest --stanza={{ patroni_cluster_name }} --type=full backup"
+
+    - name: Add crontab entry for incremental backup
+      become: true
+      cron:
+        name: PG cluster incremental backup
+        weekday: 1-6
+        minute: 0
+        hour: 1
+        user: postgres
+        job: "pgbackrest --stanza={{ patroni_cluster_name }} --type=incr backup"
+
+    - name: Add alias for patronictl for ubuntu user
+      become_user: ubuntu
+      lineinfile:
+        path: .bashrc
+        line: "alias patronictl='patronictl -c /etc/patroni/config.yml'"
+
+    - name: Source the bashrc file for ubuntu
+      become_user: ubuntu
+      shell: . /home/ubuntu/.bashrc

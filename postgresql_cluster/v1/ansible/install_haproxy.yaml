@@ -1,0 +1,74 @@
+---
+- hosts: pg
+  order: sorted
+  tasks:
+    - name: Update Repository cache
+      become: true
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+        force_apt_get: true
+
+    - name: Install packages
+      become: yes
+      apt:
+        name: "{{ packages }}"
+        state: present
+      vars:
+        packages:
+           - haproxy
+
+    - name: Backup haproxy config & empty config
+      become: yes
+      shell: cp /etc/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg.bk && > /etc/haproxy/haproxy.cfg
+
+    - name: Copy haproxy config
+      become: true
+      copy:
+        src: config/haproxy.cfg
+        dest: "{{ haproxy_config_path }}"
+        owner: ubuntu
+        group: ubuntu
+        
+    - name: Edit HAProxy configuration - Primary Group
+      become: true
+      ansible.builtin.replace:
+        path: "{{ haproxy_config_path }}"
+        regexp: 'pg-node-0'
+        replace: "server {{ hostvars[groups['pg'][0]]['inventory_hostname'] }} {{ hostvars[groups['pg'][0]]['ansible_default_ipv4']['address'] }}:5432 maxconn {{ haproxy_max_connections }} check port 8008"
+
+    - name: Edit HAProxy configuration - Replica Group
+      become: true
+      ansible.builtin.replace:
+        path: "{{ haproxy_config_path }}"
+        regexp: 'pg-node-1'
+        replace: "server {{ hostvars[groups['pg'][1]]['inventory_hostname'] }} {{ hostvars[groups['pg'][1]]['ansible_default_ipv4']['address'] }}:5432 maxconn {{ haproxy_max_connections }} check port 8008"
+
+    - name: Edit HAProxy configuration - Connection Limit
+      become: true
+      ansible.builtin.replace:
+        path: "{{ haproxy_config_path }}"
+        regexp: 'haproxy_conn_limit'
+        replace: '{{ haproxy_max_connections }}'
+
+    - name: Restart haproxy service
+      become: true
+      ansible.builtin.service:
+        name: haproxy
+        state: restarted
+
+    - name: Set passwordless authentication to postgres
+      shell: |
+        if [ ! -f ~/.pgpass ]; then
+          echo "*:*:*:postgres:{{ postgres_pass }}" > ~/.pgpass
+          echo "*:*:*:postgres:{{ postgres_pass }}" >> ~/.pgpass
+          chmod 0600 ~/.pgpass
+        fi
+
+    - name: Check connection to postgres
+      shell: psql -U postgres -h localhost -p 5000 -t -c "select inet_server_addr()"
+      register: connection_check
+
+    - name: Connection check output
+      debug:
+        msg: "PostgreSQL Primary IP: {{ connection_check.stdout }}"

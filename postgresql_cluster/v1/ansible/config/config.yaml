@@ -1,0 +1,66 @@
+scope: cluster_name
+name: node_name
+
+restapi:
+  listen: pgnode:8008
+  connect_address: pgnode:8008
+
+etcd:
+  host: pgnode:2379
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        wal_level: replica
+        hot_standby: on
+        logging_collector: on
+        max_wal_senders: 5
+        max_replication_slots: 5
+        wal_log_hints: on
+        track_functions: all
+        max_connections: mx_conn
+        max_worker_processes: mx_w_p
+        log_line_prefix: '%t [%p]: user=%u,db=%d,app=%a,client=%h'
+        log_destination: 'stderr'
+        log_directory: '/var/log/postgresql'
+
+  initdb:
+  - encoding: UTF8
+  - data-checksums
+
+  pg_hba:
+  - host replication replicator 0.0.0.0/0 scram-sha-256
+  - host replication replicator 127.0.0.1/32 trust
+  - host all all 0.0.0.0/0 scram-sha-256
+
+postgresql:
+  listen: pgnode:5432
+  connect_address: pgnode:5432
+  data_dir: "/data/pgsql/14"
+  bin_dir: "/usr/lib/postgresql/14/bin"
+  pgpass: /tmp/pgpass0
+  basebackup:
+  - waldir: "/commitlog/pgsql/14"
+  authentication:
+    replication:
+      username: replicator
+      password: replicator_pass
+    superuser:
+      username: postgres
+      password: postgres_pass
+  parameters:
+    unix_socket_directories: '/var/run/postgresql'
+    archive_command: pgbackrest --stanza=stanza_name archive-push "%p"
+    archive_mode: "on"
+
+log:
+  level: INFO
+  traceback_level: ERROR
+  dir: /var/log/patroni
