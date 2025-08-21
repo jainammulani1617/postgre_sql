@@ -1,4 +1,7 @@
 locals {
+  
+  product = var.input.product == null ? var.global.product : var.input.product
+  
   postgres = {
     source_image_ocid                           = "source_image_ocid-062df10d14676e201"
     volume_size                   = 50
